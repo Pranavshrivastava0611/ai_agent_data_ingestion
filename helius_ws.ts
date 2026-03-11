@@ -1,6 +1,6 @@
 import WebSocket from 'ws';
 import * as dotenv from 'dotenv';
-import { redis, STREAM_NAME } from './redis';
+import { redis, STREAM_NAME, WATCHLIST_KEY } from './redis';
 
 dotenv.config();
 
@@ -21,15 +21,20 @@ function createWebSocket(): WebSocket {
     return new WebSocket(`wss://mainnet.helius-rpc.com/?api-key=${API_KEY}`);
 }
 
-function sendRequest(ws: WebSocket) {
-    console.log("sending request");
+async function sendRequest(ws: WebSocket) {
+    console.log("Fetching active watchlist from Redis...");
+    const userWallets = await redis.smembers(WATCHLIST_KEY);
+    console.log(`Monitoring ${userWallets.length} user wallets + 1 static program.`);
+
+    const accountInclude = ["pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA", ...userWallets];
+
     const request = {
         jsonrpc: "2.0",
         id: 420,
         method: "transactionSubscribe",
         params: [
             {
-                accountInclude: ["pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"]
+                accountInclude
             },
             {
                 commitment: "processed",
@@ -40,6 +45,16 @@ function sendRequest(ws: WebSocket) {
         ]
     };
     ws.send(JSON.stringify(request));
+}
+
+let lastWatchlistSize = 0;
+async function checkWatchlistChanges(ws: WebSocket) {
+    const userWallets = await redis.smembers(WATCHLIST_KEY);
+    if (userWallets.length > lastWatchlistSize) {
+        console.log("New wallets detected in watchlist! Reconnecting to update filter...");
+        lastWatchlistSize = userWallets.length;
+        ws.close(); // Triggers reconnect()
+    }
 }
 
 function startPing(w: WebSocket): NodeJS.Timeout {
@@ -73,6 +88,7 @@ function reconnect() {
 function initializeWebSocket() {
     const ws = createWebSocket();
     let pingInterval: NodeJS.Timeout;
+    let watchlistInterval: NodeJS.Timeout;
 
     ws.on('open', () => {
         console.log('✅ Connected to Helius');
@@ -83,6 +99,7 @@ function initializeWebSocket() {
         // or keep custom methods
         sendRequest(ws);
         pingInterval = startPing(ws);
+        watchlistInterval = setInterval(() => checkWatchlistChanges(ws), 30000);
     });
 
     ws.on('message', async function incoming(data: WebSocket.RawData) {
@@ -105,7 +122,7 @@ function initializeWebSocket() {
 
                 try {
                     // Push every transaction to Redis Stream with XADD storing raw json via string serialization
-                    await redis.xadd(STREAM_NAME, '*', 'data', JSON.stringify(transaction), 'signature', signature);
+                    await redis.xadd(STREAM_NAME, "MAXLEN", "~", 500, "*", "data", JSON.stringify(transaction), "signature", signature);
                     console.log(`Pushed to stream: \${signature}`);
                 } catch (redisErr) {
                     console.error(`Failed to push to Redis stream:`, redisErr);
@@ -125,6 +142,9 @@ function initializeWebSocket() {
         if (pingInterval) {
             clearInterval(pingInterval);
         }
+        if (watchlistInterval) {
+            clearInterval(watchlistInterval);
+        }
         reconnect();
     });
 }
@@ -135,5 +155,4 @@ process.on('SIGINT', () => {
     redis.quit();
     process.exit(0);
 });
-
 initializeWebSocket();
